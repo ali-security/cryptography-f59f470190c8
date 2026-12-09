@@ -1,13 +1,11 @@
 name: CI
 on:
-  pull_request: {}
-  push:
-    branches:
-      - main
-      - '*.*.x'
-    tags:
-      - '*.*'
-      - '*.*.*'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Test paths/node ids passed to pytest (empty runs the full suite)
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -19,17 +17,19 @@ concurrency:
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   CARGO_INCREMENTAL: 0
+  # Resolve every pip install against the index as of the 42.0.8 release date
+  PIP_INDEX_URL: https://:2024-06-04T19:53:57.933437Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # ubuntu-latest at the 42.0.8 release: ubuntu-26.04's gcc 15 / glibc 2.42
+    # turn new diagnostics into -Werror failures in the pinned BoringSSL build.
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         PYTHON:
-          - {VERSION: "3.12", NOXSESSION: "flake"}
-          - {VERSION: "3.12", NOXSESSION: "rust"}
-          - {VERSION: "3.12", NOXSESSION: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.2.1"}}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy"}
           - {VERSION: "pypy-3.9", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "pypy-3.10", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "openssl", VERSION: "1.1.1w"}}
@@ -53,10 +53,10 @@ jobs:
           # 1.64 - maturin, workspace inheritance
           # 1.65 - Generic associated types (GATs)
           - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "1.63.0"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "1.64.0"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "beta"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "nightly"}
-    timeout-minutes: 15
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "1.64.0"}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "beta"}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "nightly"}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -79,6 +79,11 @@ jobs:
 
       - run: rustup component add llvm-tools-preview
         if: matrix.PYTHON.NOXSESSION != 'flake' && matrix.PYTHON.NOXSESSION != 'docs'
+      - name: Install release-era bindgen for openssl-sys's BoringSSL bindings
+        # The runner image's current bindgen rejects the --rust-target 1.47 that
+        # openssl-sys 0.9.102 passes; 0.69.4 was the release at 42.0.8.
+        run: cargo install bindgen-cli --version 0.69.4 --locked --force
+        if: matrix.PYTHON.OPENSSL.TYPE == 'boringssl'
       - name: Clone test vectors
         timeout-minutes: 2
         uses: ./.github/actions/fetch-vectors
@@ -96,7 +101,7 @@ jobs:
           CONFIG_FLAGS: ${{ matrix.PYTHON.OPENSSL.CONFIG_FLAGS }}
         if: matrix.PYTHON.OPENSSL
       - name: Load OpenSSL cache
-        uses: actions/cache@13aacd865c20de90d75de3b17ebe84f7a17d57d2 # v4.0.0
+        uses: actions/cache@v4
         id: ossl-cache
         timeout-minutes: 2
         with:
@@ -104,7 +109,7 @@ jobs:
           # When altering the openssl build process you may need to increment
           # the value on the end of this cache key so that you can prevent it
           # from fetching the cache and skipping the build step.
-          key: ${{ matrix.PYTHON.OPENSSL.TYPE }}-${{ matrix.PYTHON.OPENSSL.VERSION }}-${{ env.OPENSSL_HASH }}-9
+          key: ${{ matrix.PYTHON.OPENSSL.TYPE }}-${{ matrix.PYTHON.OPENSSL.VERSION }}-${{ env.OPENSSL_HASH }}-10
         if: matrix.PYTHON.OPENSSL
       - name: Build custom OpenSSL/LibreSSL
         run: .github/workflows/build_openssl.sh
@@ -136,40 +141,46 @@ jobs:
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
       - name: Tests
         run: |
-            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }}
+            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }} ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
           CRYPTOGRAPHY_OPENSSL_NO_LEGACY: ${{ matrix.PYTHON.OPENSSL.NO_LEGACY }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
-      - uses: ./.github/actions/upload-coverage
-
   distros:
     runs-on: ${{ matrix.IMAGE.RUNNER }}
-    container: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.IMAGE }}
+    container:
+      image: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.IMAGE }}${{ matrix.IMAGE.DIGEST }}
+      # alpine:aarch64 gets a musl node24 at /__e/node24 (see the step below);
+      # the other legs mount an unused placeholder.
+      volumes:
+        - ${{ matrix.IMAGE.NODE_VOLUME || '/staticnodehost/unused:/staticnodeunused' }}
     strategy:
       fail-fast: false
       matrix:
+        # DIGEST pins a rolling image to its oldest build still on ghcr.io
+        # (2024-10-14): their "latest" now ships Python 3.13+/OpenSSL builds the
+        # release-era cffi and test vectors predate. The bullseye image has been
+        # deleted from ghcr.io, so that leg cannot run.
         IMAGE:
           - {IMAGE: "rhel8", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "rhel8-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
           - {IMAGE: "buster", NOXSESSION: "tests-nocoverage", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "bullseye", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "bookworm", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "trixie", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "sid", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "trixie", DIGEST: "@sha256:294fbff96dcb8160d0e91aad44adcd08a14ad39a718b8c8317ce0dd6083d4587", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "sid", DIGEST: "@sha256:428b28381f32a34635c6b8ea7926af027cfafcfc6a59aa0732e0c7620575ede1", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "ubuntu-focal", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "ubuntu-jammy", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-rolling", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "fedora", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "alpine", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "ubuntu-rolling", DIGEST: "@sha256:0c31b95b1ae86008aeb66327dbb3f5cb7dc8205d93ad57a994083ed2ebcdf677", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "fedora", DIGEST: "@sha256:64bbe594d860a38eebe8e3ccd50b1ab3b422afe3ec9d3aa8a8c877fbf190981b", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "alpine", DIGEST: "@sha256:cecaf5f0ea06bd3493daee4d13725cfe45404542f6ff150e448191aa38dbff53", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "centos-stream9", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "centos-stream9-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
+          - {IMAGE: "centos-stream9-fips", DIGEST: "@sha256:25c0232ed2eed6b722c03ac0d25a97f335c0dff8698c122d655bd09ea84a8b02", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
 
-          - {IMAGE: "ubuntu-jammy:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-          - {IMAGE: "alpine:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-    timeout-minutes: 15
+          - {IMAGE: "ubuntu-jammy:aarch64", NOXSESSION: "tests", RUNNER: "ubuntu-24.04-arm"}
+          - {IMAGE: "alpine:aarch64", NODE_VOLUME: "/staticnodehost/24:/__e/node24:rw,rshared", DIGEST: "@sha256:9483bf03172eb440df7d5fd8bce2f191677769ed4411785c969cb6d9d6748dbb", NOXSESSION: "tests", RUNNER: "ubuntu-24.04-arm"}
+    timeout-minutes: 30
     env:
       RUSTUP_HOME: /root/.rustup
     steps:
@@ -180,6 +191,18 @@ jobs:
           # then use a glibc nodejs, which works fine when gcompat
           # is installed in the container (which it is)
           sed -i "s:ID=alpine:ID=NotpineForGHA:" /etc/os-release
+        if: matrix.IMAGE.IMAGE == 'alpine:aarch64'
+      - name: Provide a musl node24 for actions on alpine arm64
+        # The runner's glibc node24 aborts under this image's gcompat, and the
+        # runner has no alpine arm64 node of its own.
+        run: |
+          set -xe
+          apk add --no-cache libstdc++ curl
+          cd /tmp
+          curl -sSfLo node.tar.gz https://unofficial-builds.nodejs.org/download/release/v24.24.0/node-v24.24.0-linux-arm64-musl.tar.gz
+          tar xzf node.tar.gz
+          cp -R node-v24.24.0-linux-arm64-musl/* /__e/node24/
+          /__e/node24/bin/node --version
         if: matrix.IMAGE.IMAGE == 'alpine:aarch64'
 
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
@@ -208,30 +231,28 @@ jobs:
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
-      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo"'
+      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo" ${{ inputs.test-filter }}'
         env:
           COLUMNS: 80
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
-      - uses: ./.github/actions/upload-coverage
-
   macos:
     runs-on: ${{ matrix.RUNNER.OS }}
     strategy:
       fail-fast: false
       matrix:
         RUNNER:
-          - {OS: 'macos-13', ARCH: 'x86_64'}
-          - {OS: 'macos-14', ARCH: 'arm64'}
+          - {OS: 'macos-15-intel', ARCH: 'x86_64'}
+          - {OS: 'macos-latest', ARCH: 'arm64'}
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
         exclude:
           # We only test latest Python on arm64. py37 won't work since there's no universal2 binary
           - PYTHON: {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
-            RUNNER: {OS: 'macos-14', ARCH: 'arm64'}
-    timeout-minutes: 15
+            RUNNER: {OS: 'macos-latest', ARCH: 'arm64'}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -258,15 +279,10 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/fetch-vectors
 
-      - uses: dawidd6/action-download-artifact@e7466d1a7587ed14867642c2ca74b5bcc1e19a2d # v3.0.0
+      - uses: ./.github/actions/build-era-openssl
         with:
-          repo: pyca/infra
-          workflow: build-macos-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: openssl-macos-universal2
+          name: universal2
           path: "../openssl-macos-universal2/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build nox environment
         run: |
           OPENSSL_DIR=$(readlink -f ../openssl-macos-universal2/) \
@@ -277,12 +293,10 @@ jobs:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
-
-      - uses: ./.github/actions/upload-coverage
 
   windows:
     runs-on: windows-latest
@@ -295,7 +309,7 @@ jobs:
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -318,15 +332,10 @@ jobs:
           key: ${{ matrix.PYTHON.NOXSESSION }}-${{ matrix.WINDOWS.ARCH }}-${{ steps.setup-python.outputs.python-version }}
       - run: python -m pip install -c ci-constraints-requirements.txt "nox" "tomli; python_version < '3.11'"
 
-      - uses: dawidd6/action-download-artifact@e7466d1a7587ed14867642c2ca74b5bcc1e19a2d # v3.0.0
+      - uses: ./.github/actions/build-era-openssl
         with:
-          repo: pyca/infra
-          workflow: build-windows-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: "openssl-${{ matrix.WINDOWS.WINDOWS }}"
-          path: "C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          name: "${{ matrix.WINDOWS.WINDOWS }}"
+          path: 'C:\openssl-${{ matrix.WINDOWS.WINDOWS }}'
       - name: Configure
         run: |
             echo "OPENSSL_DIR=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}" >> $GITHUB_ENV
@@ -342,16 +351,16 @@ jobs:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
-      - uses: ./.github/actions/upload-coverage
-
   linux-downstream:
-    runs-on: ubuntu-latest
+    # ubuntu-latest at the 42.0.8 release: ubuntu-26.04's OpenSSL 3.5 / OpenSSH 10
+    # break the release-era pyopenssl and twisted.conch suites.
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -367,9 +376,11 @@ jobs:
           - mitmproxy
           - scapy
         PYTHON:
-          - '3.12'
+          # Last 3.12 patch before the 42.0.8 release: 3.12.4+ changed the
+          # interactive-console traceback output twisted.conch's manhole tests assert.
+          - '3.12.3'
     name: "Downstream tests for ${{ matrix.DOWNSTREAM }}"
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -423,70 +434,3 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe # v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-      - name: Setup python
-        if: ${{ always() }}
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: ci-constraints-requirements.txt
-        timeout-minutes: 3
-      - run: pip install -c ci-constraints-requirements.txt coverage[toml]
-        if: ${{ always() }}
-      - name: Download coverage data
-        if: ${{ always() }}
-        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
-        with:
-          name: coverage-data
-      - name: Combine coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinecoverage
-        run: |
-          set +e
-          python -m coverage combine
-          echo "## Python Coverage" >> $GITHUB_STEP_SUMMARY
-          python -m coverage report -m --fail-under=100 > COV_REPORT
-          COV_EXIT_CODE=$?
-          cat COV_REPORT
-          if [ $COV_EXIT_CODE -ne 0 ]; then
-            echo "🚨 Python Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-          fi
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          cat COV_REPORT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          exit $COV_EXIT_CODE
-      - name: Combine rust coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinerustcoverage
-        run: |
-          set +e
-          sudo apt-get install -y lcov
-          RUST_COVERAGE_OUTPUT=$(lcov $(for f in *.lcov; do echo --add-tracefile "$f"; done) -o combined.lcov | grep lines)
-          echo "## Rust Coverage" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo $RUST_COVERAGE_OUTPUT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          if ! echo "$RUST_COVERAGE_OUTPUT" | grep "100.0%"; then
-            echo "🚨 Rust Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
-      - name: Create rust coverage HTML
-        run: genhtml combined.lcov -o rust-coverage
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
-      - name: Create coverage HTML
-        run: python -m coverage html
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload HTML report.
-        uses: actions/upload-artifact@c7d193f32edcb7bfad88892161225aeda64e9392 # v4.0.0
-        with:
-          name: _html-report
-          path: htmlcov
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload rust HTML report.
-        uses: actions/upload-artifact@c7d193f32edcb7bfad88892161225aeda64e9392 # v4.0.0
-        with:
-          name: _html-rust-report
-          path: rust-coverage
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}

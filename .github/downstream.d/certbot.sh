@@ -2,8 +2,10 @@
 
 case "${1}" in
     install)
-        git clone --depth=1 https://github.com/certbot/certbot
+        git clone https://github.com/certbot/certbot
         cd certbot
+        # Pinned to the commit as of the cryptography 42.0.8 release date
+        git checkout "$(git rev-list -n 1 --before=2024-06-04T19:53:57Z HEAD)"
         git rev-parse HEAD
         tools/pip_install.py -e ./acme[test]
         tools/pip_install.py -e ./certbot[test]
